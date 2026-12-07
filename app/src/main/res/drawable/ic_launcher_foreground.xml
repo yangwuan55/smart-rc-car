@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#0E1116"
+        android:pathData="M0,0h108v108h-108z" />
+    <!-- car body -->
+    <path
+        android:fillColor="#4ADE80"
+        android:pathData="M26,60 L34,46 Q36,43 40,43 L68,43 Q72,43 74,46 L82,60 L82,68 Q82,71 79,71 L29,71 Q26,71 26,68 Z" />
+    <!-- windows -->
+    <path
+        android:fillColor="#0E1116"
+        android:pathData="M41,47 L50,47 L50,57 L38,57 Z M58,47 L67,47 L70,57 L58,57 Z" />
+    <!-- wheels -->
+    <path
+        android:fillColor="#111827"
+        android:pathData="M36,71 m-6,0 a6,6 0 1,0 12,0 a6,6 0 1,0 -12,0" />
+    <path
+        android:fillColor="#111827"
+        android:pathData="M72,71 m-6,0 a6,6 0 1,0 12,0 a6,6 0 1,0 -12,0" />
+    <path
+        android:fillColor="#4ADE80"
+        android:pathData="M36,71 m-2,0 a2,2 0 1,0 4,0 a2,2 0 1,0 -4,0" />
+    <path
+        android:fillColor="#4ADE80"
+        android:pathData="M72,71 m-2,0 a2,2 0 1,0 4,0 a2,2 0 1,0 -4,0" />
+</vector>
