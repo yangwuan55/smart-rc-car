@@ -38,6 +38,25 @@ class RcFrameEncoderTest {
     }
 
     @Test
+    fun `reverse throttle uses the same packing`() {
+        // Original HexUtil: b1 = ((s << 4) & 0xF0) | ((t >> 8) & 0x0F), b2 = t & 0xFF.
+        val fullReverse = RcFrameEncoder.driveFrame(1000, 0)
+        assertEquals(0x3E, fullReverse[0].toInt() and 0xFF)
+        assertEquals(0x80, fullReverse[1].toInt() and 0xFF)
+        assertEquals(0x00, fullReverse[2].toInt() and 0xFF)
+
+        val halfReverse = RcFrameEncoder.driveFrame(1000, 500)
+        assertEquals(0x81, halfReverse[1].toInt() and 0xFF)
+        assertEquals(0xF4, halfReverse[2].toInt() and 0xFF)
+
+        // Reverse combined with full steering keeps both fields intact.
+        val reverseRight = RcFrameEncoder.driveFrame(2000, 0)
+        assertEquals(0x7D, reverseRight[0].toInt() and 0xFF)
+        assertEquals(0x00, reverseRight[1].toInt() and 0xFF)
+        assertEquals(0x00, reverseRight[2].toInt() and 0xFF)
+    }
+
+    @Test
     fun `out of range input is clamped instead of wrapping`() {
         assertEquals(
             RcFrameEncoder.driveFrame(0, 0).toList(),

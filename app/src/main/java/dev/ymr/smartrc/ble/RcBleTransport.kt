@@ -14,6 +14,7 @@ import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.util.Log
 import androidx.core.content.ContextCompat
 import dev.ymr.smartrc.protocol.RcFrameDecoder
 import dev.ymr.smartrc.protocol.RcDeviceFilter
@@ -32,6 +33,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Low-level BLE transport for the RC car.
@@ -77,9 +79,30 @@ class RcBleTransport(
     /** Set once the characteristics are resolved; guards early writes. */
     private var ready = false
 
+    /**
+     * True once the handshake frame went out on the command characteristic.
+     *
+     * The car expects `20 01` before it accepts a session, so drive frames are
+     * suppressed until then. Without this gate the 50 Hz drive loop starves the
+     * handshake in the write mutex (observed: handshake 9 s late, parameter reads
+     * never sent at all).
+     */
+    @Volatile
+    private var sessionOpen = false
+
+    /**
+     * Command frames (handshake / parameter reads / brake / light) waiting for the
+     * write mutex. While non-zero, drive frames are skipped so a 50 Hz stream can
+     * never delay a one-shot command.
+     */
+    private val commandPending = AtomicInteger(0)
+
     /** Monotonic counter that lets diagnostics show real traffic rather than guesses. */
     private var framesSent = 0L
     val framesWritten: Long get() = framesSent
+
+    /** True once the handshake went out; drive frames are only sent after it. */
+    val isSessionOpen: Boolean get() = sessionOpen
 
     fun hasPermissions(): Boolean = when {
         !context.packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE) -> false
@@ -172,12 +195,17 @@ class RcBleTransport(
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
+                    Log.d(TAG, "connected ${gatt.device.address}")
                     _state.value = BleConnectionState.Discovering(gatt.device.address)
-                    gatt.requestMtu(MTU_REQUEST)
+                    // Skip MTU negotiation: discovering services right away avoids a
+                    // failed round trip.
+                    gatt.discoverServices()
                 }
 
                 BluetoothProfile.STATE_DISCONNECTED -> {
+                    Log.d(TAG, "disconnected status=$status state=$newState")
                     ready = false
+                    sessionOpen = false
                     val wasConnected = _state.value !is BleConnectionState.Connecting
                     closeGatt()
                     _state.value = BleConnectionState.Idle
@@ -189,11 +217,6 @@ class RcBleTransport(
                     }
                 }
             }
-        }
-
-        @SuppressLint("MissingPermission")
-        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-            gatt.discoverServices()
         }
 
         @SuppressLint("MissingPermission")
@@ -221,19 +244,46 @@ class RcBleTransport(
                 return
             }
 
-            driveChar?.let { it.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT }
+            driveChar?.let {
+                it.writeType = if (DRIVE_WRITE_WITHOUT_RESPONSE) {
+                    BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                } else {
+                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                }
+            }
             lightChar?.let { it.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT }
             commandChar?.let { it.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT }
 
-            statusChar?.let { subscribe(gatt, it) }
-            batteryChar?.let { subscribe(gatt, it) }
-
+            // GATT allows one outstanding operation: writing both CCCDs back to back
+            // means the second is silently dropped. Subscribe the status char first
+            // and chain the battery subscription from its onDescriptorWrite.
+            sessionOpen = false
             ready = true
-            _state.value = BleConnectionState.Connected(gatt.device.address, gatt.device.name)
-            scope.launch {
-                _events.emit(RcEvent.Ready)
-                _events.emit(RcEvent.Status(RcFrameDecoder.Status.HandshakeAccepted))
+            val status = statusChar
+            if (status != null) {
+                subscribe(gatt, status)
+            } else {
+                batteryChar?.let { subscribe(gatt, it) }
             }
+
+            _state.value = BleConnectionState.Connected(gatt.device.address, gatt.device.name)
+            scope.launch { _events.emit(RcEvent.Ready) }
+        }
+
+        override fun onDescriptorWrite(
+            gatt: BluetoothGatt,
+            descriptor: BluetoothGattDescriptor,
+            status: Int,
+        ) {
+            Log.d(TAG, "descriptor ${descriptor.characteristic.uuid} status=$status")
+            if (status != BluetoothGatt.GATT_SUCCESS) return
+            if (descriptor.characteristic.matches(RcGattProfile.CHAR_STATUS)) {
+                batteryChar?.let { subscribe(gatt, it) }
+            }
+        }
+
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            Log.d(TAG, "mtu=$mtu status=$status")
         }
 
         @Deprecated("Deprecated in Java")
@@ -270,9 +320,12 @@ class RcBleTransport(
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                scope.launch { _events.emit(RcEvent.WriteFailed(status)) }
-            }
+            if (status == BluetoothGatt.GATT_SUCCESS) return
+            Log.w(TAG, "write failed ${characteristic.uuid} status=$status")
+            // The drive stream is retried every tick; surfacing each failure would
+            // flood the UI with messages at 50 Hz.
+            if (characteristic.matches(RcGattProfile.CHAR_DRIVE)) return
+            scope.launch { _events.emit(RcEvent.WriteFailed(status)) }
         }
     }
 
@@ -283,11 +336,14 @@ class RcBleTransport(
         when {
             uuid.toString().equals(RcGattProfile.CHAR_BATTERY, ignoreCase = true) -> {
                 if (value.isNotEmpty()) {
+                    Log.d(TAG, "battery notify ${"%02x".format(value[0].toInt() and 0xFF)}")
                     scope.launch { _events.emit(RcEvent.Battery(value[0].toInt() and 0xFF)) }
                 }
             }
 
             uuid.toString().equals(RcGattProfile.CHAR_STATUS, ignoreCase = true) -> {
+                val hex = value.joinToString("") { byte -> "%02x".format(byte.toInt() and 0xFF) }
+                Log.d(TAG, "status $hex")
                 val decoded = RcFrameDecoder.decode(value) ?: return
                 scope.launch { _events.emit(RcEvent.Status(decoded)) }
             }
@@ -315,31 +371,59 @@ class RcBleTransport(
      * Returns true when the stack accepted the write.
      */
     @SuppressLint("MissingPermission")
-    private suspend fun write(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray): Boolean {
+    private suspend fun write(
+        gatt: BluetoothGatt,
+        characteristic: BluetoothGattCharacteristic,
+        value: ByteArray,
+        drive: Boolean = false,
+    ): Boolean {
         if (!ready) return false
-        return writeMutex.withLock {
-            val writeType = characteristic.writeType
-            val accepted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                gatt.writeCharacteristic(characteristic, value, writeType) == BluetoothGatt.GATT_SUCCESS
-            } else {
-                @Suppress("DEPRECATION")
-                characteristic.value = value
-                @Suppress("DEPRECATION")
-                gatt.writeCharacteristic(characteristic)
+        if (drive) {
+            // Never let the 50 Hz stream delay a one-shot command, and never drive
+            // before the car has been handshaked.
+            if (!sessionOpen || commandPending.get() != 0) return false
+        } else {
+            commandPending.incrementAndGet()
+        }
+        try {
+            return writeMutex.withLock {
+                val writeType = characteristic.writeType
+                val accepted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    gatt.writeCharacteristic(characteristic, value, writeType) == BluetoothGatt.GATT_SUCCESS
+                } else {
+                    @Suppress("DEPRECATION")
+                    characteristic.value = value
+                    @Suppress("DEPRECATION")
+                    gatt.writeCharacteristic(characteristic)
+                }
+                if (accepted) {
+                    framesSent++
+                    // Give the controller a moment; 20 ms matches the drive cadence.
+                    withTimeoutOrNull(WRITE_TIMEOUT_MS) { kotlinx.coroutines.delay(WRITE_GAP_MS) }
+                } else if (!drive) {
+                    // A drive ATT transaction may still be outstanding; the caller retries.
+                    Log.w(TAG, "stack rejected command write ${characteristic.uuid}")
+                }
+                accepted
             }
-            if (accepted) {
-                framesSent++
-                // Give the controller a moment; 20 ms matches the drive cadence.
-                withTimeoutOrNull(WRITE_TIMEOUT_MS) { kotlinx.coroutines.delay(WRITE_GAP_MS) }
-            }
-            accepted
+        } finally {
+            if (!drive) commandPending.decrementAndGet()
         }
     }
 
-    suspend fun sendHandshake() {
-        val gatt = gatt ?: return
-        val characteristic = commandChar ?: return
-        write(gatt, characteristic, dev.ymr.smartrc.protocol.RcFrameEncoder.handshakeFrame())
+    suspend fun sendHandshake(): Boolean {
+        val gatt = gatt ?: return false
+        val characteristic = commandChar ?: return false
+        repeat(HANDSHAKE_ATTEMPTS) { attempt ->
+            if (write(gatt, characteristic, dev.ymr.smartrc.protocol.RcFrameEncoder.handshakeFrame())) {
+                sessionOpen = true
+                Log.d(TAG, "handshake sent (attempt ${attempt + 1})")
+                return true
+            }
+            kotlinx.coroutines.delay(HANDSHAKE_RETRY_MS)
+        }
+        Log.w(TAG, "handshake not accepted")
+        return false
     }
 
     suspend fun sendDragBrake(enabled: Boolean) {
@@ -355,7 +439,15 @@ class RcBleTransport(
     suspend fun sendParameterRead(parameter: Int) {
         val gatt = gatt ?: return
         val characteristic = commandChar ?: return
-        write(gatt, characteristic, dev.ymr.smartrc.protocol.RcFrameEncoder.parameterReadFrame(parameter))
+        val frame = dev.ymr.smartrc.protocol.RcFrameEncoder.parameterReadFrame(parameter)
+        repeat(COMMAND_ATTEMPTS) { attempt ->
+            if (write(gatt, characteristic, frame)) {
+                Log.d(TAG, "parameter read $parameter sent (attempt ${attempt + 1})")
+                return
+            }
+            kotlinx.coroutines.delay(COMMAND_RETRY_MS)
+        }
+        Log.w(TAG, "parameter read $parameter not accepted")
     }
 
     suspend fun sendLight(on: Boolean) {
@@ -368,21 +460,23 @@ class RcBleTransport(
     suspend fun sendDrive(frame: ByteArray) {
         val gatt = gatt ?: return
         val characteristic = driveChar ?: return
-        write(gatt, characteristic, frame)
+        write(gatt, characteristic, frame, drive = true)
     }
 
     suspend fun readBattery() {
         val gatt = gatt ?: return
         val characteristic = batteryChar ?: return
-        writeMutex.withLock {
+        val issued = writeMutex.withLock {
             @SuppressLint("MissingPermission")
             gatt.readCharacteristic(characteristic)
         }
+        Log.d(TAG, "battery read issued=$issued")
     }
 
     @SuppressLint("MissingPermission")
     fun disconnect() {
         ready = false
+        sessionOpen = false
         gatt?.disconnect()
         closeGatt()
         _state.value = BleConnectionState.Idle
@@ -391,6 +485,7 @@ class RcBleTransport(
     @SuppressLint("MissingPermission")
     private fun closeGatt() {
         ready = false
+        sessionOpen = false
         gatt?.close()
         gatt = null
         commandChar = null
@@ -401,10 +496,16 @@ class RcBleTransport(
     }
 
     private companion object {
-        const val MTU_REQUEST = 247
+        const val TAG = "RcBle"
+        /** TEMPORARY experiment switch: try write-without-response on char3. */
+        const val DRIVE_WRITE_WITHOUT_RESPONSE = true
         const val WRITE_GAP_MS = 18L
         const val WRITE_TIMEOUT_MS = 120L
         const val DRAG_BRAKE_REPEAT_MS = 300L
+        const val HANDSHAKE_ATTEMPTS = 5
+        const val HANDSHAKE_RETRY_MS = 100L
+        const val COMMAND_ATTEMPTS = 5
+        const val COMMAND_RETRY_MS = 120L
 
         /** `BluetoothDevice.TRANSPORT_LE` without pulling in the whole device class name. */
         const val BluetoothDevice_TRANSPORT_LE = 2

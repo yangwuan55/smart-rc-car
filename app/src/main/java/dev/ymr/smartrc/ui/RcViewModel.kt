@@ -22,9 +22,13 @@ import dev.ymr.smartrc.data.AppOrientation
 import dev.ymr.smartrc.data.RcSettings
 import dev.ymr.smartrc.data.RcSettingsStore
 import dev.ymr.smartrc.protocol.AxisShaper
+import dev.ymr.smartrc.protocol.AxisSlewLimiter
+import dev.ymr.smartrc.protocol.DirectionDeadTime
 import dev.ymr.smartrc.protocol.RcFrameDecoder
 import dev.ymr.smartrc.protocol.RcFrameEncoder
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -42,6 +46,8 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 
 /** Immutable UI state for the whole app. */
 data class RcUiState(
@@ -82,6 +88,8 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
     private val engineAudio = EngineAudio(application, viewModelScope)
     private val haptics = HapticFeedback(application)
     private val throttleModel = ThrottleModel()
+    private val driveSlew = AxisSlewLimiter()
+    private val directionDeadTime = DirectionDeadTime()
     private val hapticTrigger = HapticTrigger()
     private var demoMode = false
     private val sensorManager = application.getSystemService(SensorManager::class.java)
@@ -130,6 +138,7 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
             .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     init {
+        watchStressConfig(application)
         viewModelScope.launch {
             settingsStore.settings.collect { settings ->
                 _ui.update {
@@ -152,15 +161,12 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
                         throttleModel.reset()
                         hapticTrigger.reset()
                         syncAudio(_ui.value.settings)
-                        viewModelScope.launch {
-                            if (demoMode) {
+                        if (demoMode) {
+                            viewModelScope.launch {
                                 virtualCar.sendParameterRead(RcFrameEncoder.PARAM_FIRMWARE_VERSION)
-                            } else {
-                                transport.sendHandshake()
-                                transport.sendParameterRead(RcFrameEncoder.PARAM_FIRMWARE_VERSION)
-                                transport.sendParameterRead(RcFrameEncoder.PARAM_SERIAL_NUMBER)
-                                transport.readBattery()
                             }
+                        } else {
+                            startSessionSetup()
                         }
                         if (!demoMode) {
                             settingsStore.rememberDevice(state.address, state.name)
@@ -169,6 +175,8 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
 
                     BleConnectionState.Idle -> {
                         stopLoops()
+                        commandAccepted?.cancel()
+                        commandAccepted = null
                         _ui.update { it.copy(devices = emptyList()) }
                     }
 
@@ -215,8 +223,9 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(lastStatus = "车辆已握手")
                 }
 
-                RcFrameDecoder.Status.CommandAccepted -> _ui.update {
-                    it.copy(lastStatus = "指令已确认")
+                RcFrameDecoder.Status.CommandAccepted -> {
+                    commandAccepted?.complete(Unit)
+                    _ui.update { it.copy(lastStatus = "指令已确认") }
                 }
 
                 is RcFrameDecoder.Status.Unknown -> _ui.update {
@@ -226,6 +235,15 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
 
             RcEvent.Disconnected -> {
                 stopLoops()
+                commandAccepted?.cancel()
+                commandAccepted = null
+                android.util.Log.d(
+                    "RcDrive",
+                    "link lost; last ${recentFrames.size} frames: " +
+                        recentFrames.joinToString(" ") { it } +
+                        " sent=${transport.framesWritten}",
+                )
+                recentFrames.clear()
                 throttleModel.reset()
                 throttleRumbleLevel.value = 0f
                 haptics.stopRumble()
@@ -453,7 +471,22 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
             virtualCar.disconnect()
             demoMode = false
         } else {
-            transport.disconnect()
+            val brakeOn = _ui.value.dragBrake
+            viewModelScope.launch {
+                // Park the car while the link is still up. The recovered protocol
+                // has no power-off opcode (the original app only ever writes
+                // 20 01 / 10 04 / 10 05 / 21 01 xx / light / drive frames), so the
+                // strongest "stop" available is neutral sticks plus the brake if
+                // the user had it engaged.
+                transport.sendDrive(
+                    RcFrameEncoder.driveFrame(
+                        RcFrameEncoder.AXIS_NEUTRAL,
+                        RcFrameEncoder.AXIS_NEUTRAL,
+                    ),
+                )
+                if (brakeOn) transport.sendDragBrake(true)
+                transport.disconnect()
+            }
         }
         stopLoops()
         // Silence the engine explicitly. The Disconnected event is not guaranteed to
@@ -482,6 +515,8 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
     fun releaseSticks() {
         rawSteering.value = RcFrameEncoder.AXIS_NEUTRAL
         rawThrottle.value = RcFrameEncoder.AXIS_NEUTRAL
+        driveSlew.reset()
+        directionDeadTime.reset()
     }
 
     fun toggleLight() {
@@ -537,6 +572,36 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
                     rawSteering.value
                 }
                 val shaped = shaper.driveFrame(steering, rawThrottle.value)
+                // Smooth the commanded values so a fast reversal is spread over
+                // several ticks instead of slamming the motor from one extreme to
+                // the other (the car drops the link on instant reversals).
+                val (slewSteer, slewThrottle) = driveSlew.step(
+                    shaper.shapeSteering(steering),
+                    shaper.shapeThrottle(rawThrottle.value),
+                )
+                val safeThrottle = directionDeadTime.apply(slewThrottle)
+                val smoothFrame = RcFrameEncoder.driveFrame(slewSteer, safeThrottle)
+
+                // TEMPORARY stress generator, configurable at runtime through
+                // files/stress.txt so a bisect needs no reinstall.
+                val cfg = stress
+                val stressFrame = when (cfg.mode) {
+                    "alternate" -> {
+                        stressTick++
+                        val phase = (stressTick / cfg.holdTicks) % 4
+                        val s = if (phase == 0L || phase == 3L) 1000 + cfg.steerAmp else 1000 - cfg.steerAmp
+                        val t = if (phase == 0L || phase == 2L) 1000 + cfg.throttleAmp else 1000 - cfg.throttleAmp
+                        val (ts, tt) = if (cfg.slew) driveSlew.step(s, t) else s to t
+                        shaper.driveFrame(ts.coerceIn(0, 2000), tt.coerceIn(0, 2000))
+                    }
+
+                    "const" -> shaper.driveFrame(
+                        (1000 + cfg.steerAmp).coerceAtMost(2000),
+                        (1000 + cfg.throttleAmp).coerceAtMost(2000),
+                    )
+
+                    else -> null
+                }
 
                 // Audio and haptics ride on the same shaped throttle that goes to the
                 // car, so what you hear matches what you actually commanded.
@@ -551,7 +616,17 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
                     virtualCar.sendDrive(shaped)
                     publishFrameCount(demoTelemetry.value?.frames ?: 0L)
                 } else {
-                    transport.sendDrive(shaped)
+                    val frame = stressFrame ?: smoothFrame
+                    recentFrames.addLast(frameHex(frame))
+                    if (recentFrames.size > RECENT_FRAME_LIMIT) recentFrames.removeFirst()
+                    transport.sendDrive(frame)
+                    driveLogCount++
+                    if (driveLogCount % DRIVE_LOG_EVERY == 0L) {
+                        android.util.Log.d(
+                            "RcDrive",
+                            "frame ${frameHex(frame)} sent=${transport.framesWritten} open=${transport.isSessionOpen}",
+                        )
+                    }
                     publishFrameCount(transport.framesWritten)
                 }
                 delay(DRIVE_TICK_MS)
@@ -579,6 +654,55 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
 
     private var lastFramePublish = 0L
 
+    private var stressTick = 0L
+    private var driveLogCount = 0L
+
+    /** Ring buffer of the most recent drive frames, dumped when the link drops. */
+    private val recentFrames = ArrayDeque<String>()
+
+    private fun frameHex(frame: ByteArray): String =
+        frame.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+
+    /**
+     * TEMPORARY experiment knobs, re-read from `files/stress.txt` every second:
+     * `mode=off|alternate|const`, `samp`, `tamp` (amplitude around neutral),
+     * `hold` (ticks per extreme). Lets one build bisect amplitude and rate.
+     */
+    private class StressConfig {
+        @Volatile var mode = "off"
+        @Volatile var steerAmp = 1000
+        @Volatile var throttleAmp = 1000
+        @Volatile var holdTicks = 3L
+        @Volatile var slew = false
+    }
+
+    private val stress = StressConfig()
+
+    private fun watchStressConfig(application: Application) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val file = File(application.getExternalFilesDir(null), "stress.txt")
+            while (isActive) {
+                runCatching {
+                    if (file.exists()) {
+                        for (line in file.readLines()) {
+                            val parts = line.split('=', limit = 2).map { it.trim() }
+                            if (parts.size != 2) continue
+                            val value = parts[1]
+                            when (parts[0]) {
+                                "mode" -> stress.mode = value
+                                "samp" -> value.toIntOrNull()?.let { stress.steerAmp = it }
+                                "tamp" -> value.toIntOrNull()?.let { stress.throttleAmp = it }
+                                "hold" -> value.toLongOrNull()?.let { stress.holdTicks = it.coerceAtLeast(1) }
+                                "slew" -> stress.slew = value == "1"
+                            }
+                        }
+                    }
+                }
+                delay(1000)
+            }
+        }
+    }
+
     /** Rate-limits frame-counter UI updates so composition stays quiet. */
     private fun publishFrameCount(count: Long) {
         val now = System.currentTimeMillis()
@@ -604,6 +728,33 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
         telemetryLoop = null
     }
 
+    /** Completed when the car acknowledges the handshake with a command-accepted frame. */
+    private var commandAccepted: CompletableDeferred<Unit>? = null
+
+    /**
+     * Runs the post-connect sequence.
+     *
+     * The handshake goes out one second after the link is up; then we wait for the
+     * car's `0xA0` command-accepted frame before reading the battery and requesting
+     * the firmware version and serial number 200 ms apart. Without this pacing the
+     * 50 Hz drive stream starves every command frame and the car drops the link.
+     */
+    private fun startSessionSetup() {
+        val ack = CompletableDeferred<Unit>()
+        commandAccepted = ack
+        viewModelScope.launch {
+            delay(HANDSHAKE_DELAY_MS)
+            if (!transport.sendHandshake()) return@launch
+            // Don't block forever if the ack frame is lost; the reads are harmless.
+            withTimeoutOrNull(COMMAND_ACK_TIMEOUT_MS) { ack.await() }
+            transport.readBattery()
+            delay(PARAM_READ_GAP_MS)
+            transport.sendParameterRead(RcFrameEncoder.PARAM_FIRMWARE_VERSION)
+            delay(PARAM_READ_GAP_MS)
+            transport.sendParameterRead(RcFrameEncoder.PARAM_SERIAL_NUMBER)
+        }
+    }
+
     // ---------------------------------------------------------------- settings
 
     fun setTrim(value: Int) = viewModelScope.launch { settingsStore.setTrim(value) }
@@ -621,6 +772,10 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setTiltSteering(enabled: Boolean) = viewModelScope.launch {
         settingsStore.setTiltSteering(enabled)
+        // Whatever the phone's posture is when tilt steering is switched on becomes
+        // the neutral point, so a user lying on the couch is not fighting a constant
+        // offset.
+        tiltListener.recenter()
         if (!enabled) tiltDegrees.value = 0f
     }
 
@@ -628,17 +783,47 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
 
     private val tiltListener = object : SensorEventListener {
         private val gravity = FloatArray(3)
+        private val rotationMatrix = FloatArray(9)
+        private var centerDegrees: Float? = null
+
+        /** Captures the next reading as the neutral position. */
+        fun recenter() {
+            centerDegrees = null
+        }
 
         override fun onSensorChanged(event: SensorEvent) {
-            // Low-pass the gravity vector, then derive roll from it in degrees, so no
-            // fused orientation sensor is needed.
-            for (i in 0..2) {
-                gravity[i] = ALPHA * gravity[i] + (1 - ALPHA) * event.values[i]
+            val rollDegrees = when (event.sensor.type) {
+                // Fused gyro + accelerometer: smooth and low latency, no low-pass lag.
+                Sensor.TYPE_GAME_ROTATION_VECTOR -> {
+                    SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
+                    // Gravity in the device frame, in the accelerometer's own
+                    // convention (it reads +g on the axis pointing up when the
+                    // phone lies flat). Anchored on that convention so the fused
+                    // path and the raw-accelerometer fallback agree in sign.
+                    val gx = rotationMatrix[2] * SensorManager.GRAVITY_EARTH
+                    val gy = rotationMatrix[5] * SensorManager.GRAVITY_EARTH
+                    Math.toDegrees(
+                        kotlin.math.atan2(gx.toDouble(), gy.toDouble()),
+                    ).toFloat()
+                }
+
+                // Fallback for devices without the fused sensor.
+                else -> {
+                    for (i in 0..2) {
+                        gravity[i] = ALPHA * gravity[i] + (1 - ALPHA) * event.values[i]
+                    }
+                    Math.toDegrees(
+                        kotlin.math.atan2(gravity[0].toDouble(), gravity[1].toDouble()),
+                    ).toFloat()
+                }
             }
-            val rollDegrees = Math.toDegrees(
-                kotlin.math.atan2(gravity[0].toDouble(), gravity[1].toDouble()),
-            ).toFloat()
-            tiltDegrees.value = -rollDegrees
+            val center = centerDegrees ?: rollDegrees.also { centerDegrees = it }
+            val relative = rollDegrees - center
+            tiltDegrees.value = if (kotlin.math.abs(relative) < TILT_DEAD_ZONE_DEGREES) {
+                0f
+            } else {
+                -relative
+            }
         }
 
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
@@ -648,7 +833,10 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun startTiltSensor() {
         if (tiltRegistered) return
-        val sensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: return
+        // Prefer the fused sensor; it is what makes tilt steering feel direct.
+        val sensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+            ?: sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+            ?: return
         sensorManager?.registerListener(tiltListener, sensor, SensorManager.SENSOR_DELAY_GAME)
         tiltRegistered = true
     }
@@ -671,6 +859,21 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
     private companion object {
         /** Drive frame period. */
         const val DRIVE_TICK_MS = 20L
+
+        /** Log one drive frame every N frames. */
+        const val DRIVE_LOG_EVERY = 50L
+
+        /** How many recent drive frames to keep for the post-mortem dump. */
+        const val RECENT_FRAME_LIMIT = 50
+
+        /** Delay between the GATT link coming up and the handshake. */
+        const val HANDSHAKE_DELAY_MS = 1000L
+
+        /** How long to wait for the car's command-accepted frame before reading params anyway. */
+        const val COMMAND_ACK_TIMEOUT_MS = 2000L
+
+        /** Gap between the battery read and the two parameter reads. */
+        const val PARAM_READ_GAP_MS = 200L
 
         /** Battery polling cadence. */
         const val TELEMETRY_TICK_MS = 15_000L
@@ -700,5 +903,8 @@ class RcViewModel(application: Application) : AndroidViewModel(application) {
 
         /** Low-pass coefficient for the gravity estimate (about 5 Hz cutoff at 50 Hz). */
         const val ALPHA = 0.92f
+
+        /** Degrees around the captured neutral that are treated as zero (hand jitter). */
+        const val TILT_DEAD_ZONE_DEGREES = 2.5f
     }
 }
